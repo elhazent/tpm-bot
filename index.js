@@ -286,9 +286,7 @@ bot.onText(/\/today/, async (msg) => {
 // ==========================================
 // 5. CRON JOB (Pengingat Otomatis Harian)
 // ==========================================
-// Jadwal: Setiap Hari Senin-Jumat Jam 09:00 Pagi WIB
-// Format Cron: Menit Jam Tanggal Bulan Hari
-cron.schedule('0 9 * * 1-5', async () => {
+cron.schedule('0 10 * * 1-5', async () => {
     const masterChatId = process.env.TELEGRAM_MASTER_CHAT_ID;
 
     if (!masterChatId) {
@@ -302,7 +300,6 @@ cron.schedule('0 9 * * 1-5', async () => {
     try {
         const todayDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
 
-        // Tembak API Notion Langsung
         const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
             method: 'POST',
             headers: {
@@ -331,10 +328,10 @@ cron.schedule('0 9 * * 1-5', async () => {
             return;
         }
 
-        let message = `🔔 **REMINDER HARIAN (${todayDate})**\nBerikut adalah tugas yang harus diselesaikan atau ditagih hari ini:\n\n`;
+        bot.sendMessage(masterChatId, `🔔 **REMINDER HARIAN (${todayDate})**\nBerikut adalah tugas yang harus diselesaikan atau ditagih hari ini:\n`, { parse_mode: 'Markdown' });
 
         tasks.forEach((task, index) => {
-            const pageId = task.id; // ID unik halaman di Notion untuk keperluan update
+            const pageId = task.id;
             const title = task.properties["Name"]?.title[0]?.text?.content || "Tanpa Judul";
             const priority = task.properties["Priority"]?.select?.name || "-";
             const assignee = task.properties["Assignee"]?.rich_text[0]?.text?.content || "Belum ada PIC";
@@ -342,11 +339,11 @@ cron.schedule('0 9 * * 1-5', async () => {
 
             const alert = (priority === 'CRITICAL' || priority === 'HIGH') ? '🚨' : '🔹';
 
-            let message = `${index + 1}. ${alert} *${title}*\n`;
-            message += `   ⏰ Tenggat: ${dueDate} | 👤 PIC: ${assignee}\n`;
+            let taskMessage = `${index + 1}. ${alert} *${title}*\n`;
+            taskMessage += `   ⏰ Tenggat: ${dueDate} | 👤 PIC: ${assignee}\n`;
 
-            // Kirim pesan per tugas agar masing-masing memiliki tombol interaktif sendiri
-            bot.sendMessage(chatId, message, {
+            // PERBAIKAN: Menggunakan masterChatId, bukan chatId
+            bot.sendMessage(masterChatId, taskMessage, {
                 parse_mode: 'Markdown',
                 reply_markup: {
                     inline_keyboard: [
@@ -357,8 +354,6 @@ cron.schedule('0 9 * * 1-5', async () => {
                 }
             });
         });
-
-        bot.sendMessage(masterChatId, message, { parse_mode: 'Markdown' });
 
     } catch (error) {
         console.error("Error Cron Job:", error);
