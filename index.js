@@ -154,26 +154,30 @@ bot.on('message', async (msg) => {
 // ==========================================
 // 5. FUNGSI PENDUKUNG: Create & Batch Save to Notion
 // ==========================================
+// ==========================================
+// 4. FUNGSI PENDUKUNG: Create & Batch Save to Notion (Safe & Support File)
+// ==========================================
 async function processAndSaveToNotion(chatId, rawText, fileUrls) {
-    const processingMsg = await bot.sendMessage(chatId, "⏳ Memproses daftar tugas dengan AI & menyimpan ke Notion...");
+    const processingMsg = await bot.sendMessage(chatId, "⏳ Memproses tugas dengan AI & menyimpan ke Notion...");
 
     try {
+        // Sanitasi teks input untuk menghindari karakter aneh yang memicu Cloudflare WAF
+        const cleanText = rawText.replace(/['"\\`]/g, " ");
         const currentTime = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
+
         const systemPrompt = `
-        Anda adalah asisten Technical Program Manager. Analisis teks berikut yang bisa berisi satu atau banyak tugas:
-        "${rawText}"
-        Waktu server saat ini (WIB): ${currentTime}
+        Analisis teks berikut dan ubah menjadi Array JSON tugas:
+        "${cleanText}"
+        Waktu WIB: ${currentTime}
         
-        TUGAS ANDA:
-        Kembalikan HANYA format JSON berupa Array dengan struktur berikut untuk setiap tugas:
+        Format JSON wajib:
         [
           {
-            "title": "Judul tugas yang padat dan jelas",
+            "title": "Judul tugas singkat dan jelas",
             "source": "Pilih HANYA SATU (JIRA, TS_REPORT, EXTERNAL, UAT, MANUAL)",
             "priority": "Pilih HANYA SATU (LOW, NORMAL, HIGH, CRITICAL)",
-            "assignee": "Nama orang yang ditugaskan (jika lebih dari satu, pisahkan dengan koma). Kosongkan ('') jika tidak ada.",
-            "tags": ["tag1", "tag2"],
-            "due_date": "Format ISO 8601 (YYYY-MM-DDTHH:mm:ss.000+07:00). Kosongkan ('') jika tidak ada."
+            "assignee": "Nama PIC jika ada, atau kosongkan ('')",
+            "due_date": "Format ISO 8601 jika ada, atau kosongkan ('')"
           }
         ]
         `;
@@ -192,6 +196,7 @@ async function processAndSaveToNotion(chatId, rawText, fileUrls) {
         }
 
         let savedCount = 0;
+        const totalTasks = tasksArray.length;
 
         for (const taskData of tasksArray) {
             const notionProperties = {
@@ -205,14 +210,11 @@ async function processAndSaveToNotion(chatId, rawText, fileUrls) {
                 notionProperties["Assignee"] = { rich_text: [{ text: { content: taskData.assignee } }] };
             }
 
-            if (taskData.tags && taskData.tags.length > 0) {
-                notionProperties["Tags"] = { multi_select: taskData.tags.map(tag => ({ name: tag })) };
-            }
-
             if (taskData.due_date && taskData.due_date !== "") {
                 notionProperties["Due Date"] = { date: { start: taskData.due_date } };
             }
 
+            // Memasukkan kembali lampiran file/gambar ke task pertama jika ada
             if (fileUrls.length > 0 && savedCount === 0) {
                 notionProperties["Attachment"] = {
                     files: fileUrls.map(f => ({
@@ -238,7 +240,7 @@ async function processAndSaveToNotion(chatId, rawText, fileUrls) {
             savedCount++;
         }
 
-        await bot.editMessageText(`✅ Berhasil menyimpan *${savedCount} tugas* ke Notion! 🎉`, {
+        await bot.editMessageText(`✅ Berhasil menyimpan *${savedCount} dari ${totalTasks} tugas* ke Notion!\n\n_📌 Info: Seluruh task telah selesai diinfokan._ 🎉`, {
             chat_id: chatId,
             message_id: processingMsg.message_id,
             parse_mode: 'Markdown'
