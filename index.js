@@ -12,43 +12,95 @@ const bot = new TelegramBot(process.env.TELEGRAM_BOT_TOKEN, { polling: true });
 const notion = new Client({ auth: process.env.NOTION_API_KEY });
 const databaseId = process.env.NOTION_DATABASE_ID;
 
-// Konfigurasi Khusus untuk 9router Pribadi Anda
 const openai = new OpenAI({
-    baseURL: process.env.NINEROUTER_BASE_URL, // Mengarah ke server 9router
-    apiKey: process.env.NINEROUTER_API_KEY,   // Kunci otentikasi 9router
+    baseURL: process.env.NINEROUTER_BASE_URL,
+    apiKey: process.env.NINEROUTER_API_KEY,
 });
 
 // ==========================================
-// 2. COMMAND /start 
+// 2. FUNGSI UTAMA: Helper Format Tampilan Task
+// ==========================================
+async function sendFormattedTaskMessage(chatId, task) {
+    const pageId = task.id;
+    const title = task.properties["Name"]?.title[0]?.text?.content || "Tanpa Judul";
+    const source = task.properties["Source"]?.select?.name || "MANUAL";
+    const status = task.properties["Status"]?.status?.name || "To-do";
+    const priority = task.properties["Priority"]?.select?.name || "NORMAL";
+    const assignee = task.properties["Assignee"]?.rich_text[0]?.text?.content || "Belum ada PIC";
+    const rawDueDate = task.properties["Due Date"]?.date?.start;
+    const dueDate = rawDueDate ? rawDueDate.split('T')[0] : "Tanpa Tenggat";
+
+    let prioIcon = '🔹';
+    if (priority === 'CRITICAL') prioIcon = '🔴';
+    else if (priority === 'HIGH') prioIcon = '🟠';
+    else if (priority === 'NORMAL') prioIcon = '🟡';
+    else if (priority === 'LOW') prioIcon = '🟢';
+
+    let taskMessage = `${prioIcon} *${title}*\n`;
+    taskMessage += `🏷️ Sumber: \`${source}\` | Status: \`${status}\` | Prioritas: \`${priority}\`\n`;
+    taskMessage += `👤 PIC: ${assignee} | ⏰ Tenggat: ${dueDate}`;
+
+    // Tentukan tombol dinamis berdasarkan status task
+    let inlineKeyboard = [];
+    if (status === 'To-do') {
+        inlineKeyboard = [
+            [
+                { text: "⏳ In Progress", callback_data: `inprogress_${pageId}` },
+                { text: "✅ Done", callback_data: `done_${pageId}` }
+            ]
+        ];
+    } else if (status === 'In progress' || status === 'In Progress') {
+        inlineKeyboard = [
+            [
+                { text: "✅ Done", callback_data: `done_${pageId}` }
+            ]
+        ];
+    }
+
+    await bot.sendMessage(chatId, taskMessage, {
+        parse_mode: 'Markdown',
+        reply_markup: {
+            inline_keyboard: inlineKeyboard
+        }
+    });
+}
+
+// ==========================================
+// 3. COMMAND /start 
 // ==========================================
 bot.onText(/\/start/, (msg) => {
-    bot.sendMessage(msg.chat.id, "🤖 Halo! Saya Asisten TPM Anda (Powered by 9router).\nKirimkan masalah atau tugas, dan saya akan merapikannya ke Notion!");
+    bot.sendMessage(msg.chat.id, "🤖 Halo! Saya Asisten TPM Anda (Powered by 9router).\nKirimkan masalah, daftar tugas, atau perintah update, dan saya akan mengurusnya ke Notion!");
 });
 
 // ==========================================
-// 3. ENGINE UTAMA (9router Parser -> Notion)
+// 4. ENGINE UTAMA: Tangani Pesan Masuk (Smart Router: Update vs Create)
 // ==========================================
-// ==========================================
-// ENGINE UTAMA: Simpan Teks & File/Gambar Pendukung ke Notion
-// ==========================================
-// ==========================================
-// ENGINE UTAMA: Tangani Teks, Single File, & Album Foto
-// ==========================================
-// Kita buat penampung sementara untuk grup media (album) agar tidak duplikat
 const mediaGroupBuffer = {};
 
 bot.on('message', async (msg) => {
     const chatId = msg.chat.id;
+    const text = msg.text;
 
-    if (msg.text && msg.text.startsWith('/')) return;
+    if (text && text.startsWith('/')) return;
 
     const hasPhoto = msg.photo && msg.photo.length > 0;
     const hasDocument = msg.document !== undefined;
-    const hasText = msg.caption || msg.text;
+    const hasText = text !== undefined;
 
     if (!hasPhoto && !hasDocument && !hasText) return;
 
-    // Jika pesan ini bagian dari Album (Media Group)
+    // A. CEK APAKAH INI PERINTAH UPDATE TASK?
+    if (hasText && !hasPhoto && !hasDocument) {
+        const lowerText = text.toLowerCase();
+        const isUpdateIntent = lowerText.startsWith('update') || lowerText.startsWith('ubah') || lowerText.startsWith('ganti') || lowerText.includes('jadi done') || lowerText.includes('menjadi done');
+
+        if (isUpdateIntent) {
+            await handleUpdateTask(chatId, text);
+            return;
+        }
+    }
+
+    // B. JIKA BAGIAN DARI ALBUM (MEDIA GROUP)
     if (msg.media_group_id) {
         if (!mediaGroupBuffer[msg.media_group_id]) {
             mediaGroupBuffer[msg.media_group_id] = {
@@ -59,7 +111,6 @@ bot.on('message', async (msg) => {
             };
         }
 
-        // Masukkan file ke penampung grup
         if (hasPhoto) {
             const photo = msg.photo[msg.photo.length - 1];
             const fileLink = await bot.getFileLink(photo.file_id);
@@ -69,7 +120,6 @@ bot.on('message', async (msg) => {
             });
         }
 
-        // Tunggu 1.5 detik agar semua foto dalam 1 album terkumpul sebelum diproses ke Notion
         clearTimeout(mediaGroupBuffer[msg.media_group_id].timer);
         mediaGroupBuffer[msg.media_group_id].timer = setTimeout(async () => {
             const groupData = mediaGroupBuffer[msg.media_group_id];
@@ -77,10 +127,10 @@ bot.on('message', async (msg) => {
             await processAndSaveToNotion(groupData.chatId, groupData.caption, groupData.fileUrls);
         }, 1500);
 
-        return; // Hentikan eksekusi agar tidak langsung diproses satuan
+        return;
     }
 
-    // Jika pesan tunggal (bukan album)
+    // C. JIKA PESAN TUNGGAL ATAU DAFTAR TUGAS (BATCH / SATUAN)
     let fileUrls = [];
     let taskTitle = "";
 
@@ -95,91 +145,108 @@ bot.on('message', async (msg) => {
         fileUrls.push({ name: doc.file_name || `document-${Date.now()}`, url: fileLink });
         taskTitle = msg.caption || `Task dari File: ${doc.file_name}`;
     } else if (hasText) {
-        taskTitle = msg.text;
+        taskTitle = text;
     }
 
     await processAndSaveToNotion(chatId, taskTitle, fileUrls);
 });
 
-// Fungsi pembantu untuk memproses AI & simpan ke Notion (supaya kode lebih bersih)
+// ==========================================
+// 5. FUNGSI PENDUKUNG: Create & Batch Save to Notion
+// ==========================================
 async function processAndSaveToNotion(chatId, rawText, fileUrls) {
-    const processingMsg = await bot.sendMessage(chatId, "⏳ Menyimpan tugas dan lampiran ke Notion...");
+    const processingMsg = await bot.sendMessage(chatId, "⏳ Memproses daftar tugas dengan AI & menyimpan ke Notion...");
 
     try {
         const currentTime = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
         const systemPrompt = `
-        Anda adalah asisten Technical Program Manager. Buatkan format JSON dari teks berikut: "${rawText}"
+        Anda adalah asisten Technical Program Manager. Analisis teks berikut yang bisa berisi satu atau banyak tugas:
+        "${rawText}"
         Waktu server saat ini (WIB): ${currentTime}
         
-        Aturan kolom JSON:
-        - "title": Judul tugas yang padat dan jelas.
-        - "source": Pilih HANYA SATU (JIRA, TS_REPORT, EXTERNAL, UAT, MANUAL).
-        - "priority": Pilih HANYA SATU (LOW, NORMAL, HIGH, CRITICAL). 
-        - "assignee": Nama orang yang ditugaskan. Kosongkan ("") jika tidak disebutkan.
-        - "tags": Array of string (misal: ["frontend", "bug"]).
-        - "due_date": Format ISO 8601 (YYYY-MM-DDTHH:mm:ss.000+07:00). Kosongkan ("") jika tidak ada.
+        TUGAS ANDA:
+        Kembalikan HANYA format JSON berupa Array dengan struktur berikut untuk setiap tugas:
+        [
+          {
+            "title": "Judul tugas yang padat dan jelas",
+            "source": "Pilih HANYA SATU (JIRA, TS_REPORT, EXTERNAL, UAT, MANUAL)",
+            "priority": "Pilih HANYA SATU (LOW, NORMAL, HIGH, CRITICAL)",
+            "assignee": "Nama orang yang ditugaskan (jika lebih dari satu, pisahkan dengan koma). Kosongkan ('') jika tidak ada.",
+            "tags": ["tag1", "tag2"],
+            "due_date": "Format ISO 8601 (YYYY-MM-DDTHH:mm:ss.000+07:00). Kosongkan ('') jika tidak ada."
+          }
+        ]
         `;
 
         const response = await openai.chat.completions.create({
-            model: "ag/gemini-3-flash-agent", // Sesuaikan dengan model yang aktif di 9router Anda
+            model: "ag/gemini-3-flash-agent",
             messages: [{ role: "system", content: systemPrompt }]
         });
 
         let aiResponse = response.choices[0].message.content;
         aiResponse = aiResponse.replace(/```json/g, "").replace(/```/g, "").trim();
-        const taskData = JSON.parse(aiResponse);
 
-        const notionProperties = {
-            "Name": { title: [{ text: { content: taskData.title } }] },
-            "Source": { select: { name: taskData.source } },
-            "Status": { status: { name: "To-do" } },
-            "Priority": { select: { name: taskData.priority } }
-        };
-
-        if (taskData.assignee && taskData.assignee !== "") {
-            notionProperties["Assignee"] = { rich_text: [{ text: { content: taskData.assignee } }] };
+        let tasksArray = JSON.parse(aiResponse);
+        if (!Array.isArray(tasksArray)) {
+            tasksArray = [tasksArray];
         }
 
-        if (taskData.tags && taskData.tags.length > 0) {
-            notionProperties["Tags"] = { multi_select: taskData.tags.map(tag => ({ name: tag })) };
-        }
+        let savedCount = 0;
 
-        if (taskData.due_date && taskData.due_date !== "") {
-            notionProperties["Due Date"] = { date: { start: taskData.due_date } };
-        }
-
-        if (fileUrls.length > 0) {
-            notionProperties["Attachment"] = {
-                files: fileUrls.map(f => ({
-                    name: f.name,
-                    external: { url: f.url }
-                }))
+        for (const taskData of tasksArray) {
+            const notionProperties = {
+                "Name": { title: [{ text: { content: taskData.title || "Tanpa Judul" } }] },
+                "Source": { select: { name: taskData.source || "MANUAL" } },
+                "Status": { status: { name: "To-do" } },
+                "Priority": { select: { name: taskData.priority || "NORMAL" } }
             };
+
+            if (taskData.assignee && taskData.assignee !== "") {
+                notionProperties["Assignee"] = { rich_text: [{ text: { content: taskData.assignee } }] };
+            }
+
+            if (taskData.tags && taskData.tags.length > 0) {
+                notionProperties["Tags"] = { multi_select: taskData.tags.map(tag => ({ name: tag })) };
+            }
+
+            if (taskData.due_date && taskData.due_date !== "") {
+                notionProperties["Due Date"] = { date: { start: taskData.due_date } };
+            }
+
+            if (fileUrls.length > 0 && savedCount === 0) {
+                notionProperties["Attachment"] = {
+                    files: fileUrls.map(f => ({
+                        name: f.name,
+                        external: { url: f.url }
+                    }))
+                };
+            }
+
+            await fetch(`https://api.notion.com/v1/pages`, {
+                method: 'POST',
+                headers: {
+                    'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
+                    'Notion-Version': '2022-06-28',
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    parent: { database_id: databaseId },
+                    properties: notionProperties
+                })
+            });
+
+            savedCount++;
         }
 
-        await fetch(`https://api.notion.com/v1/pages`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
-                'Notion-Version': '2022-06-28',
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                parent: { database_id: databaseId },
-                properties: notionProperties
-            })
-        });
-
-        const replyText = `Tugas & Lampiran Tersimpan!\n\nJudul: ${taskData.title}\nPrioritas: ${taskData.priority}\nSumber: ${taskData.source}\nJumlah Lampiran: ${fileUrls.length} file`;
-
-        await bot.editMessageText(replyText, {
+        await bot.editMessageText(`✅ Berhasil menyimpan *${savedCount} tugas* ke Notion! 🎉`, {
             chat_id: chatId,
-            message_id: processingMsg.message_id
+            message_id: processingMsg.message_id,
+            parse_mode: 'Markdown'
         });
 
     } catch (error) {
-        console.error("Error Detail Lampiran:", error);
-        bot.editMessageText("❌ Gagal menyimpan tugas atau lampiran ke Notion.", {
+        console.error("Error Detail Batch Tasks:", error);
+        bot.editMessageText("❌ Gagal memproses daftar tugas ke Notion.", {
             chat_id: chatId,
             message_id: processingMsg.message_id
         });
@@ -187,122 +254,139 @@ async function processAndSaveToNotion(chatId, rawText, fileUrls) {
 }
 
 // ==========================================
-// 4. COMMAND /today (Tarik Jadwal Hari Ini)
+// 6. FUNGSI PENDUKUNG: AI Update Task Handler
 // ==========================================
-// ==========================================
-// 4. COMMAND /today (Tarik Jadwal via Native Fetch)
-// ==========================================
-bot.onText(/\/today/, async (msg) => {
-    const chatId = msg.chat.id;
-    bot.sendMessage(chatId, "⏳ Mengambil jadwal Anda dari Notion...");
+async function handleUpdateTask(chatId, text) {
+    const processingMsg = await bot.sendMessage(chatId, "🤖 AI sedang menganalisis perubahan task...");
 
     try {
-        // Dapatkan tanggal hari ini format YYYY-MM-DD (Zona WIB)
-        const todayDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+        const currentTime = new Date().toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
 
-        // Tembak API Notion Langsung (Bypass SDK)
-        const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
+        const systemPrompt = `
+        Anda adalah asisten Technical Program Manager. Analisis perintah teks berikut untuk memperbarui task di Notion:
+        "${text}"
+        Waktu server saat ini (WIB): ${currentTime}
+        
+        TUGAS ANDA:
+        Kembalikan HANYA format JSON tunggal dengan struktur berikut:
+        {
+          "search_keyword": "Kata kunci judul task yang ingin dicari",
+          "updates": {
+            "status": "Status baru ('To-do', 'In progress', 'Done'). Kosongkan ('') jika tidak diubah.",
+            "assignee": "Nama PIC baru. Kosongkan ('') jika tidak diubah.",
+            "priority": "Prioritas baru ('LOW', 'NORMAL', 'HIGH', 'CRITICAL'). Kosongkan ('') jika tidak diubah.",
+            "due_date": "Due date format ISO 8601 (YYYY-MM-DDTHH:mm:ss.000+07:00). Kosongkan ('') jika tidak diubah."
+          }
+        }
+        `;
+
+        const response = await openai.chat.completions.create({
+            model: "ag/gemini-3-flash-agent",
+            messages: [{ role: "system", content: systemPrompt }]
+        });
+
+        let aiResponse = response.choices[0].message.content;
+        aiResponse = aiResponse.replace(/```json/g, "").replace(/```/g, "").trim();
+        const updateIntent = JSON.parse(aiResponse);
+
+        if (!updateIntent.search_keyword) {
+            await bot.editMessageText("❌ AI tidak dapat menemukan judul task yang dimaksud.", { chat_id: chatId, message_id: processingMsg.message_id });
+            return;
+        }
+
+        const searchRes = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
             method: 'POST',
             headers: {
                 'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
-                'Notion-Version': '2022-06-28', // Versi API Notion yang stabil
+                'Notion-Version': '2022-06-28',
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({
                 filter: {
-                    and: [
-                        {
-                            property: "Status",
-                            status: {
-                                does_not_equal: "Done"
-                            }
-                        },
-                        {
-                            property: "Due Date",
-                            date: {
-                                on_or_before: todayDate
-                            }
-                        }
-                    ]
-                },
-                sorts: [
-                    { property: "Priority", direction: "descending" },
-                    { property: "Due Date", direction: "ascending" }
-                ]
+                    property: "Name",
+                    title: { contains: updateIntent.search_keyword }
+                }
             })
         });
 
-        const data = await response.json();
-
-        // Cek jika API Notion menolak request kita
-        if (!response.ok) {
-            console.error("Notion API Error:", data);
-            bot.sendMessage(chatId, `❌ Gagal mengambil data: ${data.message}`);
-            return;
-        }
-
-        const tasks = data.results;
+        const searchData = await searchRes.json();
+        const tasks = searchData.results;
 
         if (!tasks || tasks.length === 0) {
-            bot.sendMessage(chatId, "🎉 Tidak ada tugas yang tertunda atau harus dikerjakan hari ini. *Clear!*", { parse_mode: 'Markdown' });
+            await bot.editMessageText(`🔍 Tidak ditemukan task dengan kata kunci *"${updateIntent.search_keyword}"*.`, { chat_id: chatId, message_id: processingMsg.message_id, parse_mode: 'Markdown' });
             return;
         }
 
-        let message = `📅 **Tugas Tertunda & Hari Ini (${todayDate})**\n\n`;
+        const targetTask = tasks[0];
+        const pageId = targetTask.id;
+        const taskTitle = targetTask.properties["Name"]?.title[0]?.text?.content || "Tanpa Judul";
+        const up = updateIntent.updates;
 
-        tasks.forEach((task, index) => {
-            const pageId = task.id; // ID unik halaman di Notion untuk keperluan update
-            const title = task.properties["Name"]?.title[0]?.text?.content || "Tanpa Judul";
-            const priority = task.properties["Priority"]?.select?.name || "-";
-            const assignee = task.properties["Assignee"]?.rich_text[0]?.text?.content || "Belum ada PIC";
-            const dueDate = task.properties["Due Date"]?.date?.start ? task.properties["Due Date"].date.start.split('T')[0] : "-";
+        const notionProperties = {};
+        let summaryChanges = [];
 
-            const alert = (priority === 'CRITICAL' || priority === 'HIGH') ? '🚨' : '🔹';
+        if (up.status && up.status !== "") {
+            notionProperties["Status"] = { status: { name: up.status } };
+            summaryChanges.push(`• Status ➡️ ${up.status}`);
+        }
 
-            let message = `${index + 1}. ${alert} *${title}*\n`;
-            message += `   ⏰ Tenggat: ${dueDate} | 👤 PIC: ${assignee}\n`;
+        if (up.assignee && up.assignee !== "") {
+            notionProperties["Assignee"] = { rich_text: [{ text: { content: up.assignee } }] };
+            summaryChanges.push(`• PIC ➡️ ${up.assignee}`);
+        }
 
-            // Kirim pesan per tugas agar masing-masing memiliki tombol interaktif sendiri
-            bot.sendMessage(chatId, message, {
-                parse_mode: 'Markdown',
-                reply_markup: {
-                    inline_keyboard: [
-                        [
-                            { text: "✅ Tandai Selesai (Done)", callback_data: `done_${pageId}` }
-                        ]
-                    ]
-                }
-            });
+        if (up.priority && up.priority !== "") {
+            notionProperties["Priority"] = { select: { name: up.priority } };
+            summaryChanges.push(`• Prioritas ➡️ ${up.priority}`);
+        }
+
+        if (up.due_date && up.due_date !== "") {
+            notionProperties["Due Date"] = { date: { start: up.due_date } };
+            summaryChanges.push(`• Tenggat ➡️ ${up.due_date.split('T')[0]}`);
+        }
+
+        if (Object.keys(notionProperties).length === 0) {
+            await bot.editMessageText(`⚠️ Tidak ada perubahan properti yang jelas pada perintah Anda untuk task *"${taskTitle}"*.`, { chat_id: chatId, message_id: processingMsg.message_id, parse_mode: 'Markdown' });
+            return;
+        }
+
+        const updateRes = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+            method: 'PATCH',
+            headers: {
+                'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
+                'Notion-Version': '2022-06-28',
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ properties: notionProperties })
         });
 
-        bot.sendMessage(chatId, message, { parse_mode: 'Markdown' });
+        if (updateRes.ok) {
+            let replyMessage = `✅ **Berhasil Memperbarui Task!**\n\n📌 *${taskTitle}*\n\nPerubahan:\n` + summaryChanges.join('\n');
+            await bot.editMessageText(replyMessage, {
+                chat_id: chatId,
+                message_id: processingMsg.message_id,
+                parse_mode: 'Markdown'
+            });
+        } else {
+            await bot.editMessageText(`❌ Gagal memperbarui task ke Notion.`, { chat_id: chatId, message_id: processingMsg.message_id });
+        }
 
     } catch (error) {
-        console.error("Error Detail /today:", error);
-        bot.sendMessage(chatId, "❌ Gagal mengambil data. Cek log terminal.");
+        console.error("Error AI Update:", error);
+        await bot.editMessageText("❌ Terjadi kesalahan saat memproses perintah update.", { chat_id: chatId, message_id: processingMsg.message_id });
     }
-});
+}
 
 // ==========================================
-// 5. CRON JOB (Pengingat Otomatis Harian)
+// 1. COMMAND /today
 // ==========================================
-// Jadwal: Setiap Hari Senin-Jumat Jam 09:00 Pagi WIB
-// Format Cron: Menit Jam Tanggal Bulan Hari
-cron.schedule('0 9 * * 1-5', async () => {
-    const masterChatId = process.env.TELEGRAM_MASTER_CHAT_ID;
-
-    if (!masterChatId) {
-        console.log("⚠️ Pengingat batal berjalan: TELEGRAM_MASTER_CHAT_ID belum diatur di .env");
-        return;
-    }
-
-    console.log("⏰ Menjalankan pengingat otomatis harian...");
-    bot.sendMessage(masterChatId, "🌅 Selamat pagi TPM! Memeriksa agenda harian Anda di Notion...");
+bot.onText(/\/today/, async (msg) => {
+    const chatId = msg.chat.id;
+    const processingMsg = await bot.sendMessage(chatId, "⏳ Mengambil jadwal hari ini dari Notion...");
 
     try {
         const todayDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
 
-        // Tembak API Notion Langsung
         const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
             method: 'POST',
             headers: {
@@ -318,6 +402,61 @@ cron.schedule('0 9 * * 1-5', async () => {
                     ]
                 },
                 sorts: [
+                    { property: "Priority", direction: "descending" },
+                    { property: "Due Date", direction: "ascending" }
+                ]
+            })
+        });
+
+        const data = await response.json();
+        const tasks = data.results;
+
+        if (!tasks || tasks.length === 0) {
+            await bot.editMessageText("🎉 Tidak ada tugas tertunda untuk hari ini. *Clear!*", {
+                chat_id: chatId,
+                message_id: processingMsg.message_id,
+                parse_mode: 'Markdown'
+            });
+            return;
+        }
+
+        await bot.editMessageText(`📅 **AGENDA HARI INI (${todayDate})**\nTotal: ${tasks.length} tugas\n`, {
+            chat_id: chatId,
+            message_id: processingMsg.message_id,
+            parse_mode: 'Markdown'
+        });
+
+        for (const task of tasks) {
+            await sendFormattedTaskMessage(chatId, task);
+        }
+
+        await bot.sendMessage(chatId, `✅ *Info:* Seluruh task hari ini sudah dilampirkan. 🎉`, { parse_mode: 'Markdown' });
+
+    } catch (error) {
+        console.error("Error /today:", error);
+        bot.sendMessage(chatId, "❌ Gagal mengambil data jadwal hari ini.");
+    }
+});
+
+// ==========================================
+// 2. COMMAND /task (Grouping Berdasarkan Tanggal)
+// ==========================================
+bot.onText(/\/task/, async (msg) => {
+    const chatId = msg.chat.id;
+    const processingMsg = await bot.sendMessage(chatId, "⏳ Mengambil seluruh tugas aktif...");
+
+    try {
+        const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
+                'Notion-Version': '2022-06-28',
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                filter: { property: "Status", status: { does_not_equal: "Done" } },
+                sorts: [
+                    { property: "Due Date", direction: "ascending" },
                     { property: "Priority", direction: "descending" }
                 ]
             })
@@ -327,42 +466,110 @@ cron.schedule('0 9 * * 1-5', async () => {
         const tasks = data.results;
 
         if (!tasks || tasks.length === 0) {
-            bot.sendMessage(masterChatId, "🎉 Selamat! Tidak ada tugas kritis yang tertunda hari ini. *Have a great day!*", { parse_mode: 'Markdown' });
+            await bot.editMessageText("🎉 Tidak ada tugas aktif saat ini. *Semua Clear!*", {
+                chat_id: chatId,
+                message_id: processingMsg.message_id,
+                parse_mode: 'Markdown'
+            });
             return;
         }
 
-        let message = `🔔 **REMINDER HARIAN (${todayDate})**\nBerikut adalah tugas yang harus diselesaikan atau ditagih hari ini:\n\n`;
+        const groupedByDate = {};
+        const noDateTasks = [];
 
-        tasks.forEach((task, index) => {
-            const pageId = task.id; // ID unik halaman di Notion untuk keperluan update
-            const title = task.properties["Name"]?.title[0]?.text?.content || "Tanpa Judul";
-            const priority = task.properties["Priority"]?.select?.name || "-";
-            const assignee = task.properties["Assignee"]?.rich_text[0]?.text?.content || "Belum ada PIC";
-            const dueDate = task.properties["Due Date"]?.date?.start ? task.properties["Due Date"].date.start.split('T')[0] : "-";
+        tasks.forEach((task) => {
+            const rawDueDate = task.properties["Due Date"]?.date?.start;
+            const dueDate = rawDueDate ? rawDueDate.split('T')[0] : null;
 
-            const alert = (priority === 'CRITICAL' || priority === 'HIGH') ? '🚨' : '🔹';
-
-            let message = `${index + 1}. ${alert} *${title}*\n`;
-            message += `   ⏰ Tenggat: ${dueDate} | 👤 PIC: ${assignee}\n`;
-
-            // Kirim pesan per tugas agar masing-masing memiliki tombol interaktif sendiri
-            bot.sendMessage(chatId, message, {
-                parse_mode: 'Markdown',
-                reply_markup: {
-                    inline_keyboard: [
-                        [
-                            { text: "✅ Tandai Selesai (Done)", callback_data: `done_${pageId}` }
-                        ]
-                    ]
-                }
-            });
+            if (dueDate) {
+                if (!groupedByDate[dueDate]) groupedByDate[dueDate] = [];
+                groupedByDate[dueDate].push(task);
+            } else {
+                noDateTasks.push(task);
+            }
         });
 
-        bot.sendMessage(masterChatId, message, { parse_mode: 'Markdown' });
+        const sortedDates = Object.keys(groupedByDate).sort();
+
+        await bot.editMessageText(`📋 **SELURUH TUGAS AKTIF (NOT DONE)**\nTotal: ${tasks.length} tugas\n`, {
+            chat_id: chatId,
+            message_id: processingMsg.message_id,
+            parse_mode: 'Markdown'
+        });
+
+        for (const dateStr of sortedDates) {
+            await bot.sendMessage(chatId, `📅 *Tenggat: ${dateStr}*`, { parse_mode: 'Markdown' });
+            for (const task of groupedByDate[dateStr]) {
+                await sendFormattedTaskMessage(chatId, task);
+            }
+        }
+
+        if (noDateTasks.length > 0) {
+            await bot.sendMessage(chatId, `📌 *Tanpa Tenggat Waktu (No Due Date)*`, { parse_mode: 'Markdown' });
+            for (const task of noDateTasks) {
+                await sendFormattedTaskMessage(chatId, task);
+            }
+        }
+
+        await bot.sendMessage(chatId, `✅ *Info:* Seluruh task yang belum done sudah dilampirkan. 🎉`, { parse_mode: 'Markdown' });
+
+    } catch (error) {
+        console.error("Error /task:", error);
+        await bot.editMessageText("❌ Gagal memproses data tugas.", {
+            chat_id: chatId,
+            message_id: processingMsg.message_id
+        });
+    }
+});
+
+// ==========================================
+// CRON JOB (Pengingat Otomatis Jam 09:00 Pagi & 17:00 Sore WIB)
+// ==========================================
+// Pola '0 9,17 * * 1-5' berarti berjalan setiap Senin-Jumat pada pukul 09:00 dan 17:00
+cron.schedule('0 0,17 * * 1-5', async () => {
+    const masterChatId = process.env.TELEGRAM_MASTER_CHAT_ID;
+    if (!masterChatId) return;
+
+    console.log("⏰ Menjalankan pengingat otomatis terjadwal (09:00 / 17:00)...");
+
+    try {
+        const now = new Date();
+        const todayDate = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+        const currentTime = now.toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit', hour12: false });
+
+        const response = await fetch(`https://api.notion.com/v1/databases/${databaseId}/query`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
+                'Notion-Version': '2022-06-28',
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                filter: {
+                    and: [
+                        { property: "Status", status: { does_not_equal: "Done" } },
+                        { property: "Due Date", date: { on_or_before: todayDate } }
+                    ]
+                },
+                sorts: [{ property: "Priority", direction: "descending" }]
+            })
+        });
+
+        const data = await response.json();
+        const tasks = data.results;
+
+        if (!tasks || tasks.length === 0) return;
+
+        await bot.sendMessage(masterChatId, `🔔 **REMINDER HARIAN (${currentTime} WIB)**\nTerdapat ${tasks.length} tugas aktif hingga hari ini:`, { parse_mode: 'Markdown' });
+
+        for (const task of tasks) {
+            await sendFormattedTaskMessage(masterChatId, task);
+        }
+
+        await bot.sendMessage(masterChatId, `✅ *Info:* Seluruh task reminder sudah dilampirkan.`, { parse_mode: 'Markdown' });
 
     } catch (error) {
         console.error("Error Cron Job:", error);
-        bot.sendMessage(masterChatId, "❌ Gagal menarik reminder otomatis dari Notion.");
     }
 }, {
     scheduled: true,
@@ -370,93 +577,8 @@ cron.schedule('0 9 * * 1-5', async () => {
 });
 
 // ==========================================
-// 6. EVENT HANDLER UNTUK TOMBOL INTERAKTIF (Callback Query)
+// 4. COMMAND /critical, /pic, /cari
 // ==========================================
-// ==========================================
-// 6. EVENT HANDLER UNTUK TOMBOL INTERAKTIF (Callback Query)
-// ==========================================
-// ==========================================
-// 6. EVENT HANDLER UNTUK TOMBOL INTERAKTIF (Callback Query)
-// ==========================================
-bot.on('callback_query', async (callbackQuery) => {
-    const msg = callbackQuery.message;
-    const data = callbackQuery.data;
-    const chatId = msg.chat.id;
-    const messageId = msg.message_id;
-
-    if (data.startsWith('done_')) {
-        const pageId = data.replace('done_', '');
-
-        // 1. WAJIB DI AWAL: Langsung jawab Telegram agar ID query tidak kedaluwarsa (>3 detik)
-        try {
-            await bot.answerCallbackQuery(callbackQuery.id, {
-                text: "⏳ Sedang memproses ke Notion...",
-                show_alert: false
-            });
-        } catch (e) {
-            // Abaikan jika error karena timeout kecil, lanjut proses Notion
-        }
-
-        // 2. Ubah sementara teks pesan di Telegram
-        await bot.editMessageText(`⏳ *Memproses penyelesaian tugas...*\n${msg.text}`, {
-            chat_id: chatId,
-            message_id: messageId,
-            parse_mode: 'Markdown'
-        });
-
-        try {
-            // 3. Tembak API Notion untuk mengubah Status menjadi "Done"
-            const response = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
-                method: 'PATCH',
-                headers: {
-                    'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
-                    'Notion-Version': '2022-06-28',
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    properties: {
-                        "Status": {
-                            status: { name: "Done" }
-                        }
-                    }
-                })
-            });
-
-            if (response.ok) {
-                const originalTitle = msg.text.split('\n')[0];
-
-                await bot.editMessageText(`✅ ~~${originalTitle}~~ \n_Status: Selesai (Done) 🎉_`, {
-                    chat_id: chatId,
-                    message_id: messageId,
-                    parse_mode: 'Markdown'
-                });
-            } else {
-                const errData = await response.json();
-                console.error("Gagal update Notion:", errData);
-
-                await bot.editMessageText(`❌ *Gagal memperbarui ke Notion!*\n${msg.text}`, {
-                    chat_id: chatId,
-                    message_id: messageId,
-                    parse_mode: 'Markdown'
-                });
-            }
-
-        } catch (error) {
-            console.error("Error Callback Query:", error);
-            bot.editMessageText(`❌ *Terjadi kesalahan sistem saat menghubungi Notion.*\n${msg.text}`, {
-                chat_id: chatId,
-                message_id: messageId,
-                parse_mode: 'Markdown'
-            });
-        }
-    }
-});
-
-// ==========================================
-// 7. FITUR LANJUTAN: /critical, /pic, DAN /cari
-// ==========================================
-
-// A. Command /critical (Filter tugas prioritas CRITICAL)
 bot.onText(/\/critical/, async (msg) => {
     const chatId = msg.chat.id;
     bot.sendMessage(chatId, "🚨 Menyaring tugas kritis (CRITICAL)...");
@@ -469,19 +591,16 @@ bot.onText(/\/critical/, async (msg) => {
             })
         });
         const data = await res.json();
-        if (!data.results || data.results.length === 0) return bot.sendMessage(chatId, "🎉 Aman! Tidak ada tugas dengan status CRITICAL.");
+        if (!data.results || data.results.length === 0) return bot.sendMessage(chatId, "🎉 Aman! Tidak ada tugas CRITICAL.");
 
-        let text = "🚨 **DAFTAR TUGAS CRITICAL**\n\n";
-        data.results.forEach((t, i) => {
-            const title = t.properties["Name"]?.title[0]?.text?.content || "-";
-            const pic = t.properties["Assignee"]?.rich_text[0]?.text?.content || "-";
-            text += `${i + 1}. *${title}* (PIC: ${pic})\n`;
-        });
-        bot.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+        await bot.sendMessage(chatId, `🚨 **DAFTAR TUGAS CRITICAL (${data.results.length})**`);
+        for (const task of data.results) {
+            await sendFormattedTaskMessage(chatId, task);
+        }
+        await bot.sendMessage(chatId, `✅ *Info:* Seluruh task critical sudah dilampirkan.`, { parse_mode: 'Markdown' });
     } catch (e) { bot.sendMessage(chatId, "❌ Gagal mengambil data critical."); }
 });
 
-// B. Command /pic [Nama] (Filter berdasarkan PIC)
 bot.onText(/\/pic (.+)/, async (msg, match) => {
     const chatId = msg.chat.id;
     const targetPic = match[1].trim();
@@ -497,17 +616,14 @@ bot.onText(/\/pic (.+)/, async (msg, match) => {
         const data = await res.json();
         if (!data.results || data.results.length === 0) return bot.sendMessage(chatId, `🎉 Tidak ada tugas aktif untuk ${targetPic}.`);
 
-        let text = `👤 **TUGAS UNTUK: ${targetPic.toUpperCase()}**\n\n`;
-        data.results.forEach((t, i) => {
-            const title = t.properties["Name"]?.title[0]?.text?.content || "-";
-            const prio = t.properties["Priority"]?.select?.name || "-";
-            text += `${i + 1}. *${title}* [${prio}]\n`;
-        });
-        bot.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+        await bot.sendMessage(chatId, `👤 **TUGAS UNTUK: ${targetPic.toUpperCase()} (${data.results.length})**`);
+        for (const task of data.results) {
+            await sendFormattedTaskMessage(chatId, task);
+        }
+        await bot.sendMessage(chatId, `✅ *Info:* Seluruh task untuk PIC ${targetPic} sudah dilampirkan.`, { parse_mode: 'Markdown' });
     } catch (e) { bot.sendMessage(chatId, "❌ Gagal memfilter PIC."); }
 });
 
-// C. Command /cari [keyword] (Pencarian cepat judul tugas)
 bot.onText(/\/cari (.+)/, async (msg, match) => {
     const chatId = msg.chat.id;
     const keyword = match[1].trim();
@@ -523,15 +639,80 @@ bot.onText(/\/cari (.+)/, async (msg, match) => {
         const data = await res.json();
         if (!data.results || data.results.length === 0) return bot.sendMessage(chatId, `🔍 Tidak ditemukan tugas dengan kata kunci "${keyword}".`);
 
-        let text = `🔍 **HASIL PENCARIAN: "${keyword}"**\n\n`;
-        data.results.forEach((t, i) => {
-            const title = t.properties["Name"]?.title[0]?.text?.content || "-";
-            const status = t.properties["Status"]?.status?.name || "-";
-            const prio = t.properties["Priority"]?.select?.name || "-";
-            text += `${i + 1}. *${title}*\n   Status: ${status} | Prioritas: ${prio}\n\n`;
-        });
-        bot.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+        await bot.sendMessage(chatId, `🔍 **HASIL PENCARIAN: "${keyword}" (${data.results.length})**`);
+        for (const task of data.results) {
+            await sendFormattedTaskMessage(chatId, task);
+        }
+        await bot.sendMessage(chatId, `✅ *Info:* Hasil pencarian selesai dilampirkan.`, { parse_mode: 'Markdown' });
     } catch (e) { bot.sendMessage(chatId, "❌ Gagal melakukan pencarian."); }
 });
 
-console.log("🚀 TPM Command Center Bot (9router) sedang berjalan...");
+
+// ==========================================
+// EVENT HANDLER TOMBOL INTERAKTIF (Callback)
+// ==========================================
+bot.on('callback_query', async (callbackQuery) => {
+    const msg = callbackQuery.message;
+    const data = callbackQuery.data;
+    const chatId = msg.chat.id;
+    const messageId = msg.message_id;
+
+    if (data.startsWith('done_') || data.startsWith('inprogress_')) {
+        const isDone = data.startsWith('done_');
+        const pageId = data.replace('done_', '').replace('inprogress_', '');
+        const targetStatus = isDone ? "Done" : "In progress";
+
+        try {
+            await bot.answerCallbackQuery(callbackQuery.id, { text: `⏳ Memperbarui ke ${targetStatus}...`, show_alert: false });
+        } catch (e) { }
+
+        try {
+            const response = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+                method: 'PATCH',
+                headers: {
+                    'Authorization': `Bearer ${process.env.NOTION_API_KEY}`,
+                    'Notion-Version': '2022-06-28',
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    properties: { "Status": { status: { name: targetStatus } } }
+                })
+            });
+
+            if (response.ok) {
+                // Ambil judul task asli dari baris pertama pesan (membersihkan format emoji/bold jika ada)
+                const originalTitleLine = msg.text.split('\n')[0];
+                const cleanTitle = originalTitleLine.replace(/^[🔴🟠🟡🟢🔹]\s*\*/, '').replace(/\*$/, '');
+
+                if (isDone) {
+                    await bot.editMessageText(`✅ ~~${originalTitleLine}~~ \n_Status: Selesai (Done) 🎉_`, {
+                        chat_id: chatId,
+                        message_id: messageId,
+                        parse_mode: 'Markdown'
+                    });
+                } else {
+                    await bot.editMessageText(`${originalTitleLine} \n_Status: Diperbarui menjadi In Progress ⏳_`, {
+                        chat_id: chatId,
+                        message_id: messageId,
+                        parse_mode: 'Markdown'
+                    });
+                }
+
+                // Kirim informasi konfirmasi tambahan setelah proses selesai
+                const statusInfoText = isDone ? "selesai (Done)" : "In Progress";
+                await bot.sendMessage(chatId, `📌 Task *"${cleanTitle}"* sudah berhasil di ubah menjadi ${statusInfoText}. 🎉`, { parse_mode: 'Markdown' });
+
+            } else {
+                await bot.editMessageText(`❌ *Gagal memperbarui status ke Notion!*`, {
+                    chat_id: chatId,
+                    message_id: messageId,
+                    parse_mode: 'Markdown'
+                });
+            }
+        } catch (error) {
+            console.error("Error Callback:", error);
+        }
+    }
+});
+
+console.log("🚀 TPM Command Center Bot (9router) berjalan sempurna dengan format rapi!");
